@@ -741,12 +741,15 @@ class AssortmentHandler:
             try:
                 if existing_message:
                     try:
-                        await self.telegram_client.edit_message(
+                        modified = await self.telegram_client.edit_message(
                             chat_id=int(self.config['forum_chat_id']),
                             message_id=existing_message.id,
                             text=new_text,
                         )
-                        print(f"✅ {brand_name} обновлён (ID {existing_message.id})")
+                        if modified:
+                            print(f"✅ {brand_name} обновлён (ID {existing_message.id})")
+                        else:
+                            print(f"ℹ️ {brand_name} без изменений (ID {existing_message.id})")
                     except Exception as edit_error:
                         if "not modified" not in str(edit_error).lower():
                             raise

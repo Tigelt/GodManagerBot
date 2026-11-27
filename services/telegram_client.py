@@ -6,6 +6,7 @@
 import logging
 import os
 from telethon import TelegramClient, functions
+from telethon.errors import MessageNotModifiedError
 from telethon.tl.types import Message
 from typing import List, Dict, Optional
 
@@ -192,13 +193,17 @@ class TelegramClientService:
             await client.disconnect()
     
     async def edit_message(self, chat_id: str, message_id: int, text: str):
-        """Редактирование сообщения"""
+        """Редактирует сообщение и возвращает, изменилось ли оно."""
         client = TelegramClient(self.session_file, self.api_id, self.api_hash)
         try:
             await client.start()
             entity = await client.get_entity(chat_id)
             await client.edit_message(entity, message_id, text, parse_mode='Markdown', link_preview=False)
             logger.info(f"✅ Сообщение {message_id} отредактировано в {chat_id}")
+            return True
+        except MessageNotModifiedError:
+            logger.info("ℹ️ Сообщение %s уже содержит актуальный текст", message_id)
+            return False
         except Exception as e:
             logger.error(f"❌ Ошибка редактирования сообщения: {e}")
             raise
