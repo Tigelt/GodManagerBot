@@ -78,15 +78,24 @@ class AssortmentHandler:
     async def handle_update_assortment_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Обработка команды /updateassortment"""
         try:
-            await update.message.reply_text("🔄 Обновляю ассортимент...")
+            await self._reply_with_retry(update, "🔄 Обновляю ассортимент...")
 
             await self.refresh_assortment_after_stock_change()
-            
-            await update.message.reply_text("✅ Ассортимент успешно обновлен!")
-            
+
         except Exception as e:
-            logger.error(f"❌ Ошибка обработки команды /updateassortment: {e}")
-            await update.message.reply_text("❌ Ошибка обновления ассортимента")
+            logger.exception("❌ Ошибка обработки команды /updateassortment: %s", e)
+            try:
+                await self._reply_with_retry(update, "❌ Ошибка обновления ассортимента")
+            except Exception:
+                logger.exception("Не удалось отправить сообщение об ошибке обновления")
+            return
+
+        # Публикация уже завершена. Сбой Bot API на этом этапе не должен менять
+        # её результат и отправлять пользователю ложное сообщение об ошибке.
+        try:
+            await self._reply_with_retry(update, "✅ Ассортимент успешно обновлен!")
+        except Exception:
+            logger.exception("Ассортимент обновлён, но финальный статус не отправлен")
     
     
     

@@ -145,7 +145,6 @@ class OrderHandler:
             if self.assortment_handler:
                 try:
                     await self.assortment_handler.refresh_assortment_after_stock_change()
-                    await query.message.reply_text("🔄 Ассортимент обновлен после отгрузки")
                 except Exception as assortment_error:
                     # Заказ, платёж и отгрузка к этому моменту уже созданы. Сбой
                     # публикации не должен помечать весь заказ как неуспешный и
@@ -158,6 +157,15 @@ class OrderHandler:
                         "⚠️ Заказ создан, но не удалось обновить ассортимент. "
                         "Ошибка записана в лог."
                     )
+                else:
+                    try:
+                        await query.message.reply_text("🔄 Ассортимент обновлен после отгрузки")
+                    except Exception:
+                        # Обновление уже завершено; сбой служебного ответа не
+                        # должен превращать успешный заказ в ошибочный.
+                        logger.exception(
+                            "Ассортимент обновлён, но статус после отгрузки не отправлен"
+                        )
             
             # Меняем статус заказа на "доставлен"
             delivered_state_href = self.config.get('order_states', {}).get('доставлен')
