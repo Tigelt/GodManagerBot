@@ -255,17 +255,20 @@ class AssortmentHandler:
     async def _prepare_assortment2(self):
         """Подготавливает ассортимент - тянет остатки со склада и создает FinalAssortment"""
         try:
-            print("🔄 Начинаю подготовку ассортиментаffff...")
-            
-            # Получаем остатки со склада
-            
+            print("🔄 Начинаю подготовку ассортимента...")
+
             stock_data = await self._get_stock_data2()
-            gg = self.final_assortment2()
             if not stock_data:
                 print("❌ Не удалось получить остатки")
-            return 1
+                return None
+
+            final_assortment = self.final_assortment2()
+            if not final_assortment:
+                print("❌ Не удалось сформировать итоговый ассортимент")
+                return None
+            return final_assortment
         except Exception as e:
-            logger.error(f"❌ Ошибка подготовки ассортимента: {e}")
+            logger.exception("❌ Ошибка подготовки ассортимента: %s", e)
             return None
         
     async def _get_stock_data2(self):
@@ -285,7 +288,13 @@ class AssortmentHandler:
             }
 
             # ВОТ ОНИ — ТВОИ СТРОКИ (НИКУДА НЕ ДЕЛИСЬ)
-            async with aiohttp.ClientSession() as session:
+            timeout = aiohttp.ClientTimeout(
+                total=60,
+                connect=15,
+                sock_connect=15,
+                sock_read=45,
+            )
+            async with aiohttp.ClientSession(timeout=timeout) as session:
                 headers = {
                     'Authorization': f'Bearer {self.config["moy_sklad_token"]}',
                     'Content-Type': 'application/json'
@@ -313,8 +322,10 @@ class AssortmentHandler:
                         logger.error(f"❌ Ошибка API: {response.status} - {error_text}")
                     return None
 
+        except asyncio.TimeoutError:
+            logger.error("❌ МойСклад не ответил за 60 секунд")
         except Exception as e:
-            logger.error(f"❌ Ошибка получения ассортимента: {e}")
+            logger.exception("❌ Ошибка получения ассортимента: %s", e)
         return None
     
     def format_name(self, name):
