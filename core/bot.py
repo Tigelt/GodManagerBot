@@ -54,7 +54,15 @@ class GodManagerBot:
             
             # Создаем Telegram Bot Application
             print("🔍 Bot token загружен из Docker secret")
-            self.app = ApplicationBuilder().token(self.config['bot_token']).build()
+            self.app = (
+                ApplicationBuilder()
+                .token(self.config['bot_token'])
+                .connect_timeout(30)
+                .read_timeout(30)
+                .write_timeout(30)
+                .pool_timeout(30)
+                .build()
+            )
             
             # Регистрируем обработчики команд
             self._register_handlers()

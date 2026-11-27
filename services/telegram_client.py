@@ -5,7 +5,7 @@
 
 import logging
 import os
-from telethon import TelegramClient
+from telethon import TelegramClient, functions
 from telethon.tl.types import Message
 from typing import List, Dict, Optional
 
@@ -201,6 +201,27 @@ class TelegramClientService:
             logger.info(f"✅ Сообщение {message_id} отредактировано в {chat_id}")
         except Exception as e:
             logger.error(f"❌ Ошибка редактирования сообщения: {e}")
+            raise
+        finally:
+            await client.disconnect()
+
+    async def export_message_link(self, chat_id: str, message_id: int) -> str:
+        """Получает корректную ссылку Telegram, включая forum topic."""
+        client = TelegramClient(self.session_file, self.api_id, self.api_hash)
+        try:
+            await client.start()
+            entity = await client.get_input_entity(chat_id)
+            exported = await client(
+                functions.channels.ExportMessageLinkRequest(
+                    channel=entity,
+                    id=message_id,
+                    grouped=False,
+                    thread=True,
+                )
+            )
+            return exported.link
+        except Exception as e:
+            logger.error(f"❌ Ошибка получения ссылки на сообщение {message_id}: {e}")
             raise
         finally:
             await client.disconnect()

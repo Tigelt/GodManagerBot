@@ -1,0 +1,10 @@
+[Unit]
+Description=Pull and deploy GodManagerBot from GitHub
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=GODMANAGER_BASE_DIR=%h/godmanagerbot
+ExecStart=%h/godmanagerbot/app/deploy/pull-deploy.sh
+

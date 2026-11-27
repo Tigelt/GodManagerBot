@@ -9,6 +9,7 @@ import logging
 import aiohttp
 from datetime import datetime
 from telegram import Update
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import ContextTypes
 
 from services.telegram_client import TelegramClientService
@@ -24,29 +25,55 @@ class AssortmentHandler:
         self.moy_sklad = moy_sklad
         self.config = config
         self.auto_publish_running = False
+        self.publish_lock = asyncio.Lock()
+
+    async def _reply_with_retry(self, update: Update, text: str, attempts: int = 3):
+        """Отправляет служебный ответ, переживая краткие сбои Bot API."""
+        if not update or not update.message:
+            return None
+
+        for attempt in range(1, attempts + 1):
+            try:
+                return await update.message.reply_text(text)
+            except (TimedOut, NetworkError):
+                if attempt == attempts:
+                    raise
+                delay = attempt * 2
+                logger.warning(
+                    "Bot API недоступен при отправке статуса; повтор %s/%s через %s сек.",
+                    attempt + 1,
+                    attempts,
+                    delay,
+                )
+                await asyncio.sleep(delay)
     
     async def handle_assortment_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Обработка команды /assortment"""
+        if self.publish_lock.locked():
+            await self._reply_with_retry(update, "⏳ Публикация ассортимента уже выполняется")
+            return
+
         try:
-            await update.message.reply_text("🔄 Подготавливаю ассортимент...")
-            
-            # Подготавливаем ассортимент
-            final_assortment = await self._prepare_assortment2()
-            if not final_assortment:
-                await update.message.reply_text("❌ Не удалось подготовить ассортимент")
-                return
-            
-            await update.message.reply_text("🔄 Публикую ассортимент, пожалуйста ожидайте...")
-            
-            # Публикуем ассортимент
-            #await self._publish_assortment(final_assortment, update, context)
-            await self._publish_assortment2(update, context)
-            
-            await update.message.reply_text("✅ Ассортимент успешно добавлен!")
-            
+            async with self.publish_lock:
+                await self._reply_with_retry(update, "🔄 Подготавливаю ассортимент...")
+
+                final_assortment = await self._prepare_assortment2()
+                if not final_assortment:
+                    await self._reply_with_retry(update, "❌ Не удалось подготовить ассортимент")
+                    return
+
+                await self._reply_with_retry(
+                    update,
+                    "🔄 Публикую ассортимент, пожалуйста ожидайте...",
+                )
+                await self._publish_assortment2(update, context)
+                await self._reply_with_retry(update, "✅ Ассортимент успешно опубликован!")
         except Exception as e:
-            logger.error(f"❌ Ошибка обработки команды /assortment: {e}")
-            await update.message.reply_text("❌ Ошибка публикации ассортимента")
+            logger.exception("❌ Ошибка обработки команды /assortment: %s", e)
+            try:
+                await self._reply_with_retry(update, "❌ Ошибка публикации ассортимента")
+            except Exception:
+                logger.exception("Не удалось отправить сообщение об ошибке публикации")
     
     async def handle_update_assortment_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Обработка команды /updateassortment"""
@@ -352,7 +379,12 @@ class AssortmentHandler:
             print(f"📤 Публикую ассортимент: {len(final_assortment)} брендов")
 
             main_message_id = await self._clear_forum_except_oldest()
+            if not main_message_id:
+                raise RuntimeError("Не найдено главное сообщение ассортимента")
+
+            main_message_id = await self._ensure_editable_main_message(main_message_id)
             brand_links = {}
+            failed_brands = []
 
             for brand_name, brand_data in final_assortment.items():
 
@@ -375,12 +407,10 @@ class AssortmentHandler:
 
                       
                         
-                        chat_id_numeric = int(self.config["forum_chat_id"])
-
-                        # Убираем префикс -100 для ссылки t.me/c/
-                        channel_id = str(chat_id_numeric).removeprefix("-100")
-
-                        message_link = f"https://t.me/c/{channel_id}/{sent_message.id}"
+                        message_link = await self.telegram_client.export_message_link(
+                            chat_id=int(self.config['forum_chat_id']),
+                            message_id=sent_message.id,
+                        )
                         brand_links[brand_name] = message_link
                         
                         
@@ -393,15 +423,55 @@ class AssortmentHandler:
 
                     except Exception as forum_error:
                         print(f"❌ Ошибка отправки: {forum_error}")
+                        failed_brands.append(brand_name)
 
-            if self.config['forum_chat_id'] and brand_links and main_message_id:
-                await self._update_main_message_with_links(main_message_id, brand_links)
+            if not brand_links:
+                raise RuntimeError("Не опубликовано ни одного бренда")
+
+            await self._update_main_message_with_links(main_message_id, brand_links)
+
+            if failed_brands:
+                raise RuntimeError(
+                    "Не опубликованы бренды: " + ", ".join(failed_brands)
+                )
 
             print("🎉 Публикация завершена!")
 
         except Exception as e:
             print(f"❌ Ошибка публикации ассортимента: {e}")
             raise e
+
+    async def _ensure_editable_main_message(self, main_message_id: int) -> int:
+        """Заменяет чужое оглавление сообщением текущей Telethon-сессии."""
+        main_message = await self.telegram_client.get_message(
+            chat_id=int(self.config['forum_chat_id']),
+            message_id=main_message_id,
+        )
+        if not main_message:
+            raise RuntimeError(f"Не удалось получить главное сообщение ID {main_message_id}")
+
+        if main_message.out:
+            return main_message_id
+
+        clean_text = re.sub(
+            r'\[([^\]]+)\]\([^)]+\)',
+            r'\1',
+            main_message.text or "▪️ЦЕНЫ И АССОРТИМЕНТ▪️",
+        )
+        replacement = await self.telegram_client.send_message(
+            chat_id=int(self.config['forum_chat_id']),
+            message=clean_text,
+            thread_id=self.config['forum_thread_id'],
+        )
+        await self.telegram_client.delete_message(
+            chat_id=int(self.config['forum_chat_id']),
+            message_id=main_message_id,
+        )
+        print(
+            f"♻️ Чужое главное сообщение {main_message_id} заменено "
+            f"на управляемое {replacement.id}"
+        )
+        return replacement.id
     
         
         
@@ -458,8 +528,15 @@ class AssortmentHandler:
                 print("✅ В форуме только одно сообщение, очистка не нужна")
                 return None
 
-        # Находим главное сообщение (самое старое текстовое)
-            main_messages = [m for m in messages if m.text and len(m.text) > 10]
+        # Находим оглавление по стабильному заголовку, а не по возрасту:
+        # после замены сообщения старейшим текстом может оказаться подпись фото.
+            main_messages = [
+                m for m in messages
+                if m.text and "ЦЕНЫ И АССОРТИМЕНТ" in m.text.upper()
+            ]
+
+            if not main_messages:
+                main_messages = [m for m in messages if m.text and len(m.text) > 10]
 
             if not main_messages:
                 print("❌ Не найдено главное сообщение с текстом!")
@@ -467,11 +544,12 @@ class AssortmentHandler:
 
             main_message = min(main_messages, key=lambda m: m.date)
 
-        # Сохраняем главное сообщение и следующие 8 сообщений
-            main_index = messages.index(main_message)
-
-            preserved_messages = messages[main_index:main_index + 8]
+        # Постоянная галерея состоит из семи старейших медиа-сообщений.
+        # Сохраняем её независимо от положения оглавления в теме.
+            media_messages = [m for m in messages if m.media]
+            preserved_messages = [main_message, *media_messages[:7]]
             preserved_ids = {m.id for m in preserved_messages}
+            preserved_ids.add(int(self.config['forum_thread_id']))
 
             print(f"🛡️ Сохраняем {len(preserved_ids)} сообщений:")
             for message in preserved_messages:
@@ -500,8 +578,8 @@ class AssortmentHandler:
             return main_message.id
 
         except Exception as e:
-            print(f"❌ Ошибка очистки форума: {e}")
-            return None
+            logger.exception("❌ Ошибка очистки форума: %s", e)
+            raise
     
     async def _update_main_message_with_links(self, main_message_id, brand_links):
         """Обновляет главное сообщение, добавляя корректные гиперссылки к брендам"""
@@ -567,7 +645,8 @@ class AssortmentHandler:
             print("✅ Главное сообщение обновлено с гиперссылками!")
 
         except Exception as e:
-            print(f"❌ Ошибка обновления главного сообщения: {e}")
+            logger.exception("❌ Ошибка обновления главного сообщения: %s", e)
+            raise
     
     
             
@@ -689,28 +768,17 @@ class AssortmentHandler:
     async def _auto_publish_assortment(self):
         """Автоматическая публикация ассортимента"""
         try:
-            from datetime import timedelta
-           
-            
-
             # Подготавливаем ассортимент
             final_assortment = await self._prepare_assortment2()
             if not final_assortment:
-                
                 return
-            
-            
-            # Публикуем ассортимент
-            #await self._publish_assortment(final_assortment, update, context)
-            await self._publish_assortment2(None, None)
-            
 
-                
+            # Публикуем ассортимент
+            await self._publish_assortment2(None, None)
 
             print("✅ [AUTO] Автопубликация завершена")
-            
+
         except Exception as e:
             logger.error(f"❌ Ошибка автопубликации ассортимента: {e}")
             print(f"❌ Ошибка автопубликации ассортимента: {e}")
-    
-   
+

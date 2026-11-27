@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 from telegram import Bot, InputFile
 from telegram.error import Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
+from telegram.request import HTTPXRequest
 from telethon import TelegramClient, events, utils
 from telethon.errors import FloodWaitError, UserAlreadyParticipantError
 from telethon.tl.functions.channels import JoinChannelRequest
@@ -157,7 +158,15 @@ class ChatMonitor:
 
         runtime_session = prepare_monitor_session(SOURCE_SESSION, RUNTIME_SESSION)
         self.client = TelegramClient(str(runtime_session), api_id, api_hash)
-        self.bot = Bot(bot_token)
+        self.bot = Bot(
+            bot_token,
+            request=HTTPXRequest(
+                connect_timeout=30,
+                read_timeout=30,
+                write_timeout=30,
+                pool_timeout=30,
+            ),
+        )
         self.destination_chat_id: Optional[int] = None
         self.allowed_chat_ids: Set[int] = set()
         self.keyword_patterns: List[Tuple[str, re.Pattern]] = []
@@ -204,6 +213,10 @@ class ChatMonitor:
     async def _check_destination_access(self) -> None:
         try:
             chat = await self.bot.get_chat(self.destination_chat_id)
+            # getChat может успешно работать даже когда пользователь заблокировал
+            # бота. sendChatAction проверяет фактическое право на доставку, не
+            # создавая служебного сообщения в переписке.
+            await self.bot.send_chat_action(self.destination_chat_id, "typing")
             logger.info("Личная переписка с получателем доступна: %s", chat.id)
         except Forbidden:
             logger.error(
