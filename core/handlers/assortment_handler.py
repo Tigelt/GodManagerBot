@@ -79,13 +79,8 @@ class AssortmentHandler:
         """Обработка команды /updateassortment"""
         try:
             await update.message.reply_text("🔄 Обновляю ассортимент...")
-            
-            # Сначала обновляем данные из Мой Склад
-            #await self._prepare_assortment()
-            await self._prepare_assortment2()
-            
-            # Потом обновляем сообщения в форуме
-            await self._update_assortment2()
+
+            await self.refresh_assortment_after_stock_change()
             
             await update.message.reply_text("✅ Ассортимент успешно обновлен!")
             
@@ -654,66 +649,150 @@ class AssortmentHandler:
             
             
     async def _update_assortment2(self):
-        try:
-            print("🔄 Обновляю ассортимент...")
+        """Обновляет существующие брендовые посты, сопоставляя их по заголовку.
 
-            # 1. Загружаем финальный ассортимент
-            with open("data/finalAssortment.json", "r", encoding="utf-8") as f:
-                assortment_data = json.load(f)
+        Позиционное сопоставление здесь недопустимо: в теме перед ассортиментом
+        находятся медиа-сообщения. Если считать их брендами, Telegram пытается
+        записать длинный текст в подпись фото (лимит 1024), после чего все
+        последующие бренды сдвигаются, а ссылки оглавления ведут не туда.
+        """
+        print("🔄 Обновляю ассортимент...")
 
-            # 2. Получаем сообщения из форума
-            messages = []
-            async for message in self.telegram_client.iter_messages(
-                int(self.config['forum_chat_id']),
-                reply_to=self.config['forum_thread_id'],
-                limit=None
+        with open("data/finalAssortment.json", "r", encoding="utf-8") as f:
+            assortment_data = json.load(f)
+
+        messages = []
+        async for message in self.telegram_client.iter_messages(
+            int(self.config['forum_chat_id']),
+            reply_to=self.config['forum_thread_id'],
+            limit=None,
+        ):
+            messages.append(message)
+
+        main_messages = [
+            message for message in messages
+            if message.text and "ЦЕНЫ И АССОРТИМЕНТ" in message.text.upper()
+        ]
+        if not main_messages:
+            raise RuntimeError("Не найдено оглавление ассортимента")
+        main_message = min(main_messages, key=lambda message: message.date)
+
+        expected_names = {
+            self._normalize_brand_heading(brand_name): brand_name
+            for brand_name in assortment_data
+        }
+        brand_messages = {}
+        duplicate_messages = []
+
+        for message in sorted(messages, key=lambda item: (item.date, item.id)):
+            # Корень темы, оглавление и сообщения с фотографиями не являются
+            # брендовыми постами и никогда не должны редактироваться апдейтом.
+            if (
+                message.id in {int(self.config['forum_thread_id']), main_message.id}
+                or message.media
+                or not message.text
             ):
-                if message.text:
-                    messages.append(message)
+                continue
 
-            # 3. Сортируем по дате (старые → новые)
-            messages.sort(key=lambda x: x.date)
+            brand_name = expected_names.get(
+                self._normalize_brand_heading(message.text.splitlines()[0])
+            )
+            if not brand_name:
+                continue
+            if brand_name in brand_messages:
+                duplicate_messages.append(message)
+            else:
+                brand_messages[brand_name] = message
 
-            # 4. Убираем главное сообщение
-            brand_messages = messages[1:]
+        brand_links = {}
+        inactive_messages = []
+        failures = []
 
-            # 5. Обновляем по порядку
-            for i, (brand_name, brand_data) in enumerate(assortment_data.items()):
-                if i >= len(brand_messages):
-                    break
+        for brand_name, brand_data in assortment_data.items():
+            whole_packs = brand_data.get("whole_packs", {}).get("flavour", [])
+            loose_packs = brand_data.get("loose_packs", {}).get("flavour", [])
+            existing_message = brand_messages.get(brand_name)
 
-                whole_packs = brand_data["whole_packs"]["flavour"]
-                loose_packs = brand_data["loose_packs"]["flavour"]
+            if not whole_packs and not loose_packs:
+                if existing_message:
+                    inactive_messages.append(existing_message)
+                continue
 
-                # пропускаем пустые
-                if not whole_packs and not loose_packs:
-                    continue
+            new_text = self._format_brand_message2(
+                brand_name,
+                whole_packs,
+                loose_packs,
+            )
+            if len(new_text) > 4096:
+                failures.append(f"{brand_name}: сообщение длиннее 4096 символов")
+                continue
 
-                new_text = self._format_brand_message2(
-                    brand_name,
-                    whole_packs,
-                    loose_packs
-                )
-
-                message_to_update = brand_messages[i]
-
-                try:
-                    await self.telegram_client.edit_message(
+            try:
+                if existing_message:
+                    try:
+                        await self.telegram_client.edit_message(
+                            chat_id=int(self.config['forum_chat_id']),
+                            message_id=existing_message.id,
+                            text=new_text,
+                        )
+                        print(f"✅ {brand_name} обновлён (ID {existing_message.id})")
+                    except Exception as edit_error:
+                        if "not modified" not in str(edit_error).lower():
+                            raise
+                        print(f"ℹ️ {brand_name} без изменений (ID {existing_message.id})")
+                    message_id = existing_message.id
+                else:
+                    sent_message = await self.telegram_client.send_message(
                         chat_id=int(self.config['forum_chat_id']),
-                        message_id=message_to_update.id,
-                        text=new_text
+                        message=new_text,
+                        thread_id=self.config['forum_thread_id'],
                     )
+                    message_id = sent_message.id
+                    print(f"➕ {brand_name} создан (ID {message_id})")
 
-                    print(f"✅ {brand_name} обновлён")
+                brand_links[brand_name] = await self.telegram_client.export_message_link(
+                    chat_id=int(self.config['forum_chat_id']),
+                    message_id=message_id,
+                )
+            except Exception as error:
+                logger.exception("Не удалось обновить бренд %s", brand_name)
+                failures.append(f"{brand_name}: {error}")
 
-                except Exception as e:
-                    if "not modified" in str(e):
-                        print(f"ℹ️ {brand_name} без изменений")
-                    else:
-                        print(f"❌ Ошибка {brand_name}: {e}")
+        if failures:
+            raise RuntimeError("; ".join(failures))
 
-        except Exception as e:
-            print(f"❌ Общая ошибка: {e}")     
+        # Сначала гарантируем, что все посты и ссылки готовы. Только после этого
+        # меняем оглавление и удаляем устаревшие/дублирующиеся сообщения.
+        await self._update_main_message_with_links(main_message.id, brand_links)
+
+        cleanup_messages = inactive_messages + duplicate_messages
+        for message in cleanup_messages:
+            await self.telegram_client.delete_message(
+                chat_id=int(self.config['forum_chat_id']),
+                message_id=message.id,
+            )
+            print(f"🗑️ Удалён устаревший брендовый пост ID {message.id}")
+
+        print(
+            f"✅ Ассортимент обновлён: брендов={len(brand_links)}, "
+            f"удалено={len(cleanup_messages)}"
+        )
+
+    @staticmethod
+    def _normalize_brand_heading(value: str) -> str:
+        """Нормализует первую строку брендового поста для точного сопоставления."""
+        heading = value.splitlines()[0] if value else ""
+        for marker in ("▪️", "▪", "**", "__", "`"):
+            heading = heading.replace(marker, "")
+        return " ".join(heading.split()).casefold()
+
+    async def refresh_assortment_after_stock_change(self):
+        """Последовательно обновляет данные и посты, исключая параллельный publish."""
+        async with self.publish_lock:
+            prepared = await self._prepare_assortment2()
+            if not prepared:
+                raise RuntimeError("Не удалось подготовить ассортимент")
+            await self._update_assortment2()
             
             
             
@@ -768,13 +847,14 @@ class AssortmentHandler:
     async def _auto_publish_assortment(self):
         """Автоматическая публикация ассортимента"""
         try:
-            # Подготавливаем ассортимент
-            final_assortment = await self._prepare_assortment2()
-            if not final_assortment:
-                return
+            async with self.publish_lock:
+                # Подготавливаем ассортимент
+                final_assortment = await self._prepare_assortment2()
+                if not final_assortment:
+                    return
 
-            # Публикуем ассортимент
-            await self._publish_assortment2(None, None)
+                # Публикуем ассортимент
+                await self._publish_assortment2(None, None)
 
             print("✅ [AUTO] Автопубликация завершена")
 
